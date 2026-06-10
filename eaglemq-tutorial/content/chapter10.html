@@ -1,0 +1,113 @@
+<div class="chapter-content">
+    <h1>第10章: 延迟消息与时间轮</h1>
+    
+    <div class="info-box">
+        <strong>学习目标:</strong> 理解延迟消息的应用场景,掌握时间轮算法原理和实现。
+    </div>
+
+    <h2>10.1 延迟消息应用场景</h2>
+    
+    <ul>
+        <li><strong>订单超时取消:</strong> 下单30分钟后未支付自动取消</li>
+        <li><strong>定时任务:</strong> 每天凌晨2点执行数据备份</li>
+        <li><strong>重试延迟:</strong> 失败后延迟5分钟再重试</li>
+    </ul>
+
+    <h2>10.2 时间轮算法</h2>
+    
+    <p>时间轮(Timing Wheel)是一种高效的定时任务调度算法,类似时钟的指针转动。</p>
+    
+    <div class="diagram-container">
+        <svg width="400" height="400" viewBox="0 0 400 400">
+            <text x="200" y="25" text-anchor="middle" font-weight="bold">时间轮示意图</text>
+            
+            <!-- 圆形时间轮 -->
+            <circle cx="200" cy="220" r="120" fill="none" stroke="#2563eb" stroke-width="3"/>
+            
+            <!-- 刻度 -->
+            <line x1="200" y1="100" x2="200" y2="110" stroke="#64748b" stroke-width="2"/>
+            <line x1="260" y1="160" x2="255" y2="165" stroke="#64748b" stroke-width="2"/>
+            <line x1="260" y1="280" x2="255" y2="275" stroke="#64748b" stroke-width="2"/>
+            <line x1="200" y1="340" x2="200" y2="330" stroke="#64748b" stroke-width="2"/>
+            <line x1="140" y1="280" x2="145" y2="275" stroke="#64748b" stroke-width="2"/>
+            <line x1="140" y1="160" x2="145" y2="165" stroke="#64748b" stroke-width="2"/>
+            
+            <!-- 指针 -->
+            <line x1="200" y1="220" x2="200" y2="120" stroke="#ef4444" stroke-width="3"/>
+            <circle cx="200" cy="220" r="5" fill="#ef4444"/>
+            
+            <!-- 槽位标签 -->
+            <text x="200" y="90" text-anchor="middle" font-size="10">Slot 0</text>
+            <text x="275" y="155" text-anchor="middle" font-size="10">Slot 1</text>
+            <text x="275" y="290" text-anchor="middle" font-size="10">Slot 2</text>
+            <text x="200" y="360" text-anchor="middle" font-size="10">Slot 3</text>
+            <text x="125" y="290" text-anchor="middle" font-size="10">Slot 4</text>
+            <text x="125" y="155" text-anchor="middle" font-size="10">Slot 5</text>
+            
+            <!-- 说明 -->
+            <text x="200" y="390" text-anchor="middle" font-size="11">指针每秒转动一格,触发对应槽位的任务</text>
+        </svg>
+    </div>
+
+    <h2>10.3 EagleMQ时间轮实现</h2>
+    
+    <div class="project-code">
+        <h4>时间轮核心逻辑</h4>
+        <pre><code class="language-java">
+/**
+ * 时间轮管理器
+ */
+public class TimeWheelModelManager {
+    
+    private int tickDuration = 1000; // 每格1秒
+    private int ticksPerWheel = 60;  // 60格
+    private List<List<DelayedMessage>> wheel; // 时间轮
+    private int currentTick = 0; // 当前指针位置
+    
+    /**
+     * 添加延迟消息
+     */
+    public void addDelayedMessage(MessageDTO message, int delaySeconds) {
+        // 计算目标槽位
+        int targetTick = (currentTick + delaySeconds) % ticksPerWheel;
+        
+        // 将消息添加到对应槽位
+        wheel.get(targetTick).add(new DelayedMessage(message, delaySeconds));
+    }
+    
+    /**
+     * 定时扫描任务
+     */
+    public void doScanTask() {
+        ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
+        
+        scheduler.scheduleAtFixedRate(() -> {
+            // 获取当前槽位的消息
+            List<DelayedMessage> messages = wheel.get(currentTick);
+            
+            // 处理到期的消息
+            for (DelayedMessage delayedMsg : messages) {
+                if (delayedMsg.isExpired()) {
+                    // 投递消息
+                    deliverMessage(delayedMsg.getMessage());
+                }
+            }
+            
+            // 清空当前槽位
+            messages.clear();
+            
+            // 移动指针
+            currentTick = (currentTick + 1) % ticksPerWheel;
+        }, 0, tickDuration, TimeUnit.MILLISECONDS);
+    }
+}
+        </code></pre>
+    </div>
+
+    <h2>本章小结</h2>
+    <ul>
+        <li>✅ 延迟消息的应用场景</li>
+        <li>✅ 时间轮算法原理</li>
+        <li>✅ EagleMQ的时间轮实现</li>
+    </ul>
+</div>

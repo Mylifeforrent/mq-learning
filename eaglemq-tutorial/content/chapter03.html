@@ -1,0 +1,563 @@
+<div class="chapter-content">
+    <h1>第3章: 消息存储设计</h1>
+    
+    <div class="info-box">
+        <strong>学习目标:</strong> 深入理解EagleMQ的存储架构,掌握CommitLog和ConsumeQueue的设计原理,了解MMap如何提升性能。
+    </div>
+
+    <h2>3.1 为什么需要特殊的存储设计?</h2>
+    
+    <p>消息队列的核心挑战之一是<strong>高性能持久化</strong>。传统数据库在面对海量消息时会遇到性能瓶颈:</p>
+    
+    <div class="warning-box">
+        <strong>传统存储的问题:</strong>
+        <ul>
+            <li><strong>随机写:</strong> 数据库索引更新导致磁盘随机IO,性能低下</li>
+            <li><strong>事务开销:</strong> ACID保证带来额外的性能损耗</li>
+            <li><strong>索引维护:</strong> 大量索引更新影响写入速度</li>
+            <li><strong>吞吐量低:</strong> 通常只能达到几千QPS</li>
+        </ul>
+    </div>
+    
+    <p>EagleMQ采用<strong>顺序写 + 异步索引</strong>的设计,实现了十万级QPS的高吞吐。</p>
+
+    <h2>3.2 CommitLog: 消息的物理存储</h2>
+    
+    <h3>3.2.1 什么是CommitLog?</h3>
+    
+    <p>CommitLog是消息的<strong>物理存储文件</strong>,所有消息都按到达顺序追加写入,不做任何排序或分区。</p>
+    
+    <div class="diagram-container">
+        <svg width="700" height="250" viewBox="0 0 700 250">
+            <text x="350" y="25" text-anchor="middle" font-weight="bold" font-size="14">CommitLog文件结构</text>
+            
+            <!-- 文件示意 -->
+            <rect x="50" y="50" width="600" height="40" fill="#2563eb" rx="5"/>
+            <text x="80" y="75" fill="white" font-size="12">00000000 (文件名:偏移量)</text>
+            
+            <!-- 消息1 -->
+            <rect x="50" y="100" width="120" height="50" fill="#3b82f6" rx="3"/>
+            <text x="110" y="120" text-anchor="middle" fill="white" font-size="10">Message 1</text>
+            <text x="110" y="135" text-anchor="middle" fill="white" font-size="9">Size: 256 bytes</text>
+            
+            <!-- 消息2 -->
+            <rect x="170" y="100" width="100" height="50" fill="#3b82f6" rx="3"/>
+            <text x="220" y="120" text-anchor="middle" fill="white" font-size="10">Message 2</text>
+            <text x="220" y="135" text-anchor="middle" fill="white" font-size="9">Size: 128 bytes</text>
+            
+            <!-- 消息3 -->
+            <rect x="270" y="100" width="140" height="50" fill="#3b82f6" rx="3"/>
+            <text x="340" y="120" text-anchor="middle" fill="white" font-size="10">Message 3</text>
+            <text x="340" y="135" text-anchor="middle" fill="white" font-size="9">Size: 512 bytes</text>
+            
+            <!-- 省略号 -->
+            <text x="430" y="130" font-size="20" fill="#64748b">...</text>
+            
+            <!-- 消息N -->
+            <rect x="470" y="100" width="120" height="50" fill="#3b82f6" rx="3"/>
+            <text x="530" y="120" text-anchor="middle" fill="white" font-size="10">Message N</text>
+            <text x="530" y="135" text-anchor="middle" fill="white" font-size="9">Size: 256 bytes</text>
+            
+            <!-- 说明 -->
+            <text x="50" y="180" font-size="11" fill="#64748b">• 所有消息顺序追加,不分Topic</text>
+            <text x="50" y="200" font-size="11" fill="#64748b">• 文件大小固定(默认1GB),写满后创建新文件</text>
+            <text x="50" y="220" font-size="11" fill="#64748b">• 文件名表示起始偏移量(如00000000表示从0开始)</text>
+            <text x="50" y="240" font-size="11" fill="#64748b">• 顺序写性能远高于随机写(可达10倍提升)</text>
+        </svg>
+    </div>
+
+    <h3>3.2.2 CommitLog的优势</h3>
+    
+    <ol>
+        <li><strong>顺序写性能高:</strong> 磁盘顺序写速度可达600MB/s,随机写只有100KB/s</li>
+        <li><strong>简化设计:</strong> 不需要考虑消息排序、分区等复杂逻辑</li>
+        <li><strong>便于恢复:</strong> 重启后可以从最后一个完整消息继续写入</li>
+        <li><strong>易于复制:</strong> Slave可以按顺序同步Master的CommitLog</li>
+    </ol>
+
+    <h3>3.2.3 CommitLog实现详解</h3>
+    
+    <div class="project-code">
+        <h4>核心实现: <a href="file:///Users/macbookair/vscode-workspace/从0到1手写分布式消息队列/eaglemq/eaglemq-broker/src/main/java/org/idea/eaglemq/broker/core/CommitLogAppendHandler.java">CommitLogAppendHandler.java</a></h4>
+        <pre><code class="language-java">
+/**
+ * CommitLog追加处理器
+ * 负责将消息追加写入CommitLog文件
+ */
+public class CommitLogAppendHandler {
+    
+    private static final int FILE_SIZE = 1024 * 1024 * 1024; // 1GB
+    private Map<String, CommitLogMMapFileModelManager> topicFileManagerMap = new ConcurrentHashMap<>();
+    
+    /**
+     * 追加消息到CommitLog
+     * 
+     * @param topic 主题名称
+     * @param messageDTO 消息对象
+     * @return 写入位置信息(文件名、偏移量、长度)
+     */
+    public ConsumeMsgCommitLogDTO appendMsg(String topic, MessageDTO messageDTO) {
+        // 1. 获取或创建该Topic的CommitLog文件管理器
+        CommitLogMMapFileModelManager fileManager = 
+            topicFileManagerMap.computeIfAbsent(topic, k -> {
+                CommitLogMMapFileModelManager manager = new CommitLogMMapFileModelManager();
+                manager.init(topic, FILE_SIZE);
+                return manager;
+            });
+        
+        // 2. 序列化消息
+        byte[] messageBody = JSON.toJSONBytes(messageDTO);
+        
+        // 3. 构建消息存储格式
+        // | totalSize(4字节) | magicCode(4字节) | bodyLength(4字节) | body(N字节) |
+        ByteBuffer buffer = ByteBuffer.allocate(12 + messageBody.length);
+        buffer.putInt(12 + messageBody.length);  // 总长度
+        buffer.putInt(0);                         // 魔数(版本标识)
+        buffer.putInt(messageBody.length);        // 消息体长度
+        buffer.put(messageBody);                  // 消息体
+        
+        // 4. 追加写入文件(通过MMap)
+        long offset = fileManager.append(buffer.array());
+        
+        // 5. 返回写入位置信息
+        ConsumeMsgCommitLogDTO commitLogDTO = new ConsumeMsgCommitLogDTO();
+        commitLogDTO.setFileName(fileManager.getCurrentFileName());
+        commitLogDTO.setCommitLogOffset(offset);
+        commitLogDTO.setCommitLogSize(12 + messageBody.length);
+        
+        return commitLogDTO;
+    }
+}
+        </code></pre>
+        <div class="code-explanation">
+            <p><strong>关键点解析:</strong></p>
+            <ul>
+                <li><strong>按Topic管理:</strong> 每个Topic有独立的CommitLog文件序列</li>
+                <li><strong>消息格式:</strong> 总长度 + 魔数 + 消息体长度 + 消息体,方便读取时解析</li>
+                <li><strong>MMap写入:</strong> 通过内存映射文件写入,操作系统负责刷盘</li>
+                <li><strong>返回位置:</strong> 记录文件名、偏移量、长度,用于构建ConsumeQueue索引</li>
+            </ul>
+        </div>
+    </div>
+
+    <h2>3.3 ConsumeQueue: 消费队列索引</h2>
+    
+    <h3>3.3.1 为什么需要ConsumeQueue?</h3>
+    
+    <p>如果Consumer直接从CommitLog读取消息,会遇到以下问题:</p>
+    
+    <ul>
+        <li><strong>效率低:</strong> CommitLog包含所有Topic的消息,Consumer需要遍历整个文件才能找到自己需要的消息</li>
+        <li><strong>无法并发:</strong> 多个Consumer同时扫描CommitLog会造成资源竞争</li>
+        <li><strong>位点管理困难:</strong> 难以记录每个Consumer的消费进度</li>
+    </ul>
+    
+    <p><strong>解决方案:</strong> 为每个Topic的每个Queue创建一个ConsumeQueue,存储消息在CommitLog中的索引。</p>
+
+    <h3>3.3.2 ConsumeQueue的结构</h3>
+    
+    <div class="diagram-container">
+        <svg width="700" height="350" viewBox="0 0 700 350">
+            <text x="350" y="25" text-anchor="middle" font-weight="bold" font-size="14">ConsumeQueue索引结构</text>
+            
+            <!-- Topic和Queue标识 -->
+            <rect x="50" y="50" width="200" height="30" fill="#10b981" rx="5"/>
+            <text x="150" y="70" text-anchor="middle" fill="white" font-weight="bold">order_topic / Queue 0</text>
+            
+            <!-- ConsumeQueue文件 -->
+            <rect x="50" y="90" width="600" height="30" fill="#34d399" rx="5"/>
+            <text x="100" y="110" fill="white" font-size="11">00000000 (索引文件)</text>
+            
+            <!-- 索引项1 -->
+            <rect x="50" y="130" width="180" height="60" fill="#6ee7b7" rx="3"/>
+            <text x="140" y="150" text-anchor="middle" font-weight="bold" font-size="10">Index Entry 0</text>
+            <text x="140" y="165" text-anchor="middle" font-size="9">CommitLog Offset: 0</text>
+            <text x="140" y="180" text-anchor="middle" font-size="9">Size: 256</text>
+            
+            <!-- 索引项2 -->
+            <rect x="240" y="130" width="180" height="60" fill="#6ee7b7" rx="3"/>
+            <text x="330" y="150" text-anchor="middle" font-weight="bold" font-size="10">Index Entry 1</text>
+            <text x="330" y="165" text-anchor="middle" font-size="9">CommitLog Offset: 256</text>
+            <text x="330" y="180" text-anchor="middle" font-size="9">Size: 128</text>
+            
+            <!-- 索引项3 -->
+            <rect x="430" y="130" width="180" height="60" fill="#6ee7b7" rx="3"/>
+            <text x="520" y="150" text-anchor="middle" font-weight="bold" font-size="10">Index Entry 2</text>
+            <text x="520" y="165" text-anchor="middle" font-size="9">CommitLog Offset: 384</text>
+            <text x="520" y="180" text-anchor="middle" font-size="9">Size: 512</text>
+            
+            <!-- 箭头指向CommitLog -->
+            <line x1="140" y1="190" x2="140" y2="230" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,5"/>
+            <line x1="330" y1="190" x2="330" y2="230" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,5"/>
+            <line x1="520" y1="190" x2="520" y2="230" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,5"/>
+            
+            <!-- CommitLog示意 -->
+            <rect x="50" y="230" width="600" height="30" fill="#2563eb" rx="5"/>
+            <text x="100" y="250" fill="white" font-size="11">CommitLog File</text>
+            
+            <rect x="50" y="270" width="120" height="40" fill="#3b82f6" rx="3"/>
+            <text x="110" y="295" text-anchor="middle" fill="white" font-size="9">Msg @ offset 0</text>
+            
+            <rect x="170" y="270" width="100" height="40" fill="#3b82f6" rx="3"/>
+            <text x="220" y="295" text-anchor="middle" fill="white" font-size="9">Msg @ 256</text>
+            
+            <rect x="270" y="270" width="140" height="40" fill="#3b82f6" rx="3"/>
+            <text x="340" y="295" text-anchor="middle" fill="white" font-size="9">Msg @ offset 384</text>
+            
+            <!-- 说明 -->
+            <text x="50" y="330" font-size="11" fill="#64748b">• ConsumeQueue只存储索引(偏移量+长度),不存储消息内容</text>
+            <text x="50" y="345" font-size="11" fill="#64748b">• Consumer先读ConsumeQueue获取位置,再根据位置从CommitLog读取消息</text>
+        </svg>
+    </div>
+
+    <h3>3.3.3 ConsumeQueue的实现</h3>
+    
+    <div class="project-code">
+        <h4>索引构建: <a href="file:///Users/macbookair/vscode-workspace/从0到1手写分布式消息队列/eaglemq/eaglemq-broker/src/main/java/org/idea/eaglemq/broker/core/ConsumeQueueAppendHandler.java">ConsumeQueueAppendHandler.java</a></h3>
+        <pre><code class="language-java">
+/**
+ * ConsumeQueue追加处理器
+ * 异步构建ConsumeQueue索引
+ */
+public class ConsumeQueueAppendHandler {
+    
+    private Map<String, ConsumeQueueMMapFileModelManager> topicQueueFileManagerMap = new ConcurrentHashMap<>();
+    
+    /**
+     * 构建ConsumeQueue索引
+     * 
+     * @param topic 主题名称
+     * @param queueId 队列ID
+     * @param commitLogDTO CommitLog写入位置信息
+     */
+    public void appendConsumeQueue(String topic, int queueId, 
+                                    ConsumeMsgCommitLogDTO commitLogDTO) {
+        // 1. 构建索引key: topic_queueId
+        String key = topic + "_" + queueId;
+        
+        // 2. 获取或创建ConsumeQueue文件管理器
+        ConsumeQueueMMapFileModelManager fileManager = 
+            topicQueueFileManagerMap.computeIfAbsent(key, k -> {
+                ConsumeQueueMMapFileModelManager manager = new ConsumeQueueMMapFileModelManager();
+                manager.init(topic, queueId);
+                return manager;
+            });
+        
+        // 3. 构建索引项(20字节)
+        // | commitLogOffset(8字节) | size(4字节) | tagCode(8字节) |
+        ByteBuffer buffer = ByteBuffer.allocate(20);
+        buffer.putLong(commitLogDTO.getCommitLogOffset());  // CommitLog偏移量
+        buffer.putInt(commitLogDTO.getCommitLogSize());      // 消息长度
+        buffer.putLong(0);                                    // Tag哈希码(用于过滤)
+        
+        // 4. 追加索引到ConsumeQueue文件
+        fileManager.append(buffer.array());
+    }
+}
+        </code></pre>
+    </div>
+
+    <h3>3.3.4 Consumer如何读取消息</h3>
+    
+    <div class="code-example">
+        <h4>消息读取流程</h4>
+        <pre><code class="language-java">
+/**
+ * 从ConsumeQueue读取消息
+ */
+public List<ConsumeMsgRespDTO> consumeMessages(String topic, int queueId, 
+                                                long offset, int batchSize) {
+    List<ConsumeMsgRespDTO> result = new ArrayList<>();
+    
+    // 1. 从ConsumeQueue读取索引
+    ConsumeQueueMMapFileModel cqFile = getCQFile(topic, queueId);
+    for (int i = 0; i < batchSize; i++) {
+        // 读取索引项(20字节)
+        ByteBuffer indexBuffer = cqFile.read(offset * 20, 20);
+        long commitLogOffset = indexBuffer.getLong();  // 获取CommitLog偏移量
+        int size = indexBuffer.getInt();               // 获取消息长度
+        
+        // 2. 根据索引从CommitLog读取消息内容
+        CommitLogMMapFileModel clFile = getCLFile(topic, commitLogOffset);
+        ByteBuffer messageBuffer = clFile.read(commitLogOffset, size);
+        
+        // 3. 解析消息
+        MessageDTO message = parseMessage(messageBuffer);
+        
+        // 4. 封装响应
+        ConsumeMsgRespDTO respDTO = new ConsumeMsgRespDTO();
+        respDTO.setMessage(message);
+        respDTO.setQueueId(queueId);
+        respDTO.setCommitLogOffset(commitLogOffset);
+        
+        result.add(respDTO);
+        
+        offset++; // 移动到下一个索引
+    }
+    
+    return result;
+}
+        </code></pre>
+        <div class="code-explanation">
+            <p><strong>两步读取策略:</strong></p>
+            <ol>
+                <li><strong>第一步:</strong> 从ConsumeQueue读取索引(轻量,快速定位)</li>
+                <li><strong>第二步:</strong> 根据索引从CommitLog读取消息内容(按需加载)</li>
+            </ol>
+            <p>这种设计类似数据库的"索引覆盖扫描",避免了全表扫描。</p>
+        </div>
+    </div>
+
+    <h2>3.4 MMap: 内存映射文件</h2>
+    
+    <h3>3.4.1 什么是MMap?</h3>
+    
+    <p>MMap(Memory-Mapped File)是一种<strong>将文件直接映射到进程地址空间</strong>的技术,应用程序可以像访问内存一样访问文件。</p>
+    
+    <div class="diagram-container">
+        <svg width="700" height="300" viewBox="0 0 700 300">
+            <text x="350" y="25" text-anchor="middle" font-weight="bold" font-size="14">传统IO vs MMap对比</text>
+            
+            <!-- 传统IO -->
+            <text x="175" y="60" text-anchor="middle" font-weight="bold" fill="#ef4444">传统IO (read/write)</text>
+            
+            <rect x="50" y="80" width="100" height="40" fill="#cbd5e1" rx="5"/>
+            <text x="100" y="105" text-anchor="middle" font-size="11">用户缓冲区</text>
+            
+            <line x1="100" y1="120" x2="100" y2="150" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="100,150 95,140 105,140" fill="#ef4444"/>
+            <text x="120" y="140" font-size="10" fill="#ef4444">copy</text>
+            
+            <rect x="50" y="150" width="100" height="40" fill="#94a3b8" rx="5"/>
+            <text x="100" y="175" text-anchor="middle" font-size="11">内核缓冲区</text>
+            
+            <line x1="100" y1="190" x2="100" y2="220" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="100,220 95,210 105,210" fill="#ef4444"/>
+            <text x="120" y="210" font-size="10" fill="#ef4444">copy</text>
+            
+            <rect x="50" y="220" width="100" height="40" fill="#64748b" rx="5"/>
+            <text x="100" y="245" text-anchor="middle" font-size="11">磁盘文件</text>
+            
+            <text x="100" y="280" text-anchor="middle" font-size="10" fill="#ef4444">2次拷贝 + 2次系统调用</text>
+            
+            <!-- MMap -->
+            <text x="525" y="60" text-anchor="middle" font-weight="bold" fill="#10b981">MMap</text>
+            
+            <rect x="450" y="80" width="100" height="40" fill="#10b981" rx="5"/>
+            <text x="500" y="105" text-anchor="middle" font-size="11">用户空间</text>
+            
+            <line x1="500" y1="120" x2="500" y2="220" stroke="#10b981" stroke-width="3" stroke-dasharray="5,5"/>
+            <text x="520" y="170" font-size="10" fill="#10b981">直接映射</text>
+            
+            <rect x="450" y="220" width="100" height="40" fill="#059669" rx="5"/>
+            <text x="500" y="245" text-anchor="middle" font-size="11">磁盘文件</text>
+            
+            <text x="500" y="280" text-anchor="middle" font-size="10" fill="#10b981">0次拷贝 + PageCache</text>
+        </svg>
+    </div>
+
+    <h3>3.4.2 MMap的优势</h3>
+    
+    <ul>
+        <li><strong>零拷贝:</strong> 数据直接从PageCache读取,无需在用户态和内核态之间拷贝</li>
+        <li><strong>减少系统调用:</strong> 只需一次mmap系统调用,后续访问无需syscall</li>
+        <li><strong>操作系统优化:</strong> 利用OS的PageCache机制,自动预读和延迟写</li>
+        <li><strong>大文件友好:</strong> 可以映射超过物理内存的大文件,OS负责换页</li>
+    </ul>
+
+    <h3>3.4.3 EagleMQ中的MMap实现</h3>
+    
+    <div class="project-code">
+        <h4>MMap文件模型: <a href="file:///Users/macbookair/vscode-workspace/从0到1手写分布式消息队列/eaglemq/eaglemq-broker/src/main/java/org/idea/eaglemq/broker/core/CommitLogMMapFileModel.java">CommitLogMMapFileModel.java</a></h4>
+        <pre><code class="language-java">
+/**
+ * MMap文件模型
+ * 封装了RandomAccessFile和MappedByteBuffer的操作
+ */
+public class CommitLogMMapFileModel {
+    
+    private RandomAccessFile randomAccessFile;
+    private MappedByteBuffer mappedByteBuffer;
+    private long fileSize;
+    private long wrotePosition = 0; // 当前写入位置
+    
+    /**
+     * 初始化MMap文件
+     */
+    public void init(String filePath, long fileSize) throws IOException {
+        this.fileSize = fileSize;
+        
+        // 1. 创建RandomAccessFile
+        this.randomAccessFile = new RandomAccessFile(filePath, "rw");
+        
+        // 2. 设置文件大小(预分配空间)
+        this.randomAccessFile.setLength(fileSize);
+        
+        // 3. 创建内存映射(映射整个文件)
+        this.mappedByteBuffer = this.randomAccessFile.getChannel().map(
+            FileChannel.MapMode.READ_WRITE, 0, fileSize
+        );
+    }
+    
+    /**
+     * 追加数据
+     * 
+     * @param data 要写入的数据
+     * @return 写入前的位置(偏移量)
+     */
+    public synchronized long append(byte[] data) {
+        // 检查剩余空间
+        if (wrotePosition + data.length > fileSize) {
+            throw new RuntimeException("文件空间不足");
+        }
+        
+        // 记录当前位置
+        long currentPosition = wrotePosition;
+        
+        // 写入数据到MappedByteBuffer
+        mappedByteBuffer.position((int) wrotePosition);
+        mappedByteBuffer.put(data);
+        
+        // 更新写入位置
+        wrotePosition += data.length;
+        
+        return currentPosition;
+    }
+    
+    /**
+     * 读取数据
+     * 
+     * @param position 读取位置
+     * @param length 读取长度
+     * @return 读取的数据
+     */
+    public ByteBuffer read(long position, int length) {
+        mappedByteBuffer.position((int) position);
+        byte[] data = new byte[length];
+        mappedByteBuffer.get(data);
+        return ByteBuffer.wrap(data);
+    }
+    
+    /**
+     * 强制刷盘(将PageCache数据写入磁盘)
+     */
+    public void flush() {
+        mappedByteBuffer.force();
+    }
+}
+        </code></pre>
+        <div class="code-explanation">
+            <p><strong>关键操作:</strong></p>
+            <ul>
+                <li><strong>init():</strong> 创建文件并映射到内存,预分配空间避免动态扩容</li>
+                <li><strong>append():</strong> 追加写入,线程安全(synchronized),返回写入位置</li>
+                <li><strong>read():</strong> 随机读取,支持从任意位置读取任意长度</li>
+                <li><strong>flush():</strong> 强制刷盘,确保数据持久化(可选,影响性能)</li>
+            </ul>
+        </div>
+    </div>
+
+    <h2>3.5 双层存储架构的优势</h2>
+    
+    <div class="tip-box">
+        <strong>CommitLog + ConsumeQueue设计的核心价值:</strong>
+    </div>
+    
+    <table style="width: 100%; border-collapse: collapse; margin: 1.5rem 0;">
+        <thead>
+            <tr style="background-color: var(--bg-secondary);">
+                <th style="padding: 12px; border: 1px solid var(--border-color);">特性</th>
+                <th style="padding: 12px; border: 1px solid var(--border-color);">传统方案</th>
+                <th style="padding: 12px; border: 1px solid var(--border-color);">EagleMQ方案</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>写入方式</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">随机写(索引更新)</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">✅ 顺序写(CommitLog)</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>读取效率</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">全表扫描</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">✅ 索引定位(ConsumeQueue)</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>并发能力</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">锁竞争严重</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">✅ 读写分离,并发高</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>扩展性</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">单表瓶颈</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">✅ 多Queue并行</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>吞吐量</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">几千QPS</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">✅ 十万级QPS</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h2>3.6 文件管理和清理策略</h2>
+    
+    <h3>3.6.1 文件滚动</h3>
+    
+    <p>当CommitLog文件写满(达到1GB)时,会创建新文件继续写入:</p>
+    
+    <div class="code-example">
+        <h4>文件滚动逻辑</h4>
+        <pre><code class="language-java">
+// 伪代码示意
+if (currentFile.wrotePosition + messageSize > FILE_SIZE) {
+    // 1. 关闭当前文件
+    currentFile.flush();
+    currentFile.close();
+    
+    // 2. 创建新文件(文件名递增)
+    String newFileName = String.format("%08d", nextFileOffset);
+    CommitLogMMapFileModel newFile = new CommitLogMMapFileModel();
+    newFile.init(topic + "/" + newFileName, FILE_SIZE);
+    
+    // 3. 切换当前文件
+    currentFile = newFile;
+}
+        </code></pre>
+    </div>
+
+    <h3>3.6.2 文件清理</h3>
+    
+    <p>过期的CommitLog文件会被定期清理,释放磁盘空间:</p>
+    
+    <ul>
+        <li><strong>基于时间:</strong> 保留最近7天的文件</li>
+        <li><strong>基于空间:</strong> 磁盘使用率超过75%时触发清理</li>
+        <li><strong>基于引用:</strong> 确保所有Consumer都已消费完该文件中的消息</li>
+    </ul>
+
+    <h2>本章小结</h2>
+    
+    <p>通过本章学习,你应该掌握了:</p>
+    <ul>
+        <li>✅ CommitLog的顺序写设计和优势</li>
+        <li>✅ ConsumeQueue的索引机制和读取流程</li>
+        <li>✅ MMap内存映射文件的原理和实现</li>
+        <li>✅ 双层存储架构如何解决性能和扩展性问题</li>
+        <li>✅ 文件滚动和清理策略</li>
+    </ul>
+
+    <div class="info-box">
+        <strong>下一章预告:</strong> 我们将深入探讨文件IO的性能优化技术,包括零拷贝、PageCache、顺序读写等高级主题。
+    </div>
+
+    <div class="practice-section">
+        <h3>📝 实践练习</h3>
+        <ol>
+            <li>查看Broker的commitlog目录,观察文件命名和大小</li>
+            <li>发送100条消息,观察ConsumeQueue文件的变化</li>
+            <li>阅读 <a href="file:///Users/macbookair/vscode-workspace/从0到1手写分布式消息队列/eaglemq/eaglemq-broker/src/main/java/org/idea/eaglemq/broker/core/CommitLogMMapFileModel.java">CommitLogMMapFileModel.java</a> 源码,理解MMap操作细节</li>
+            <li>尝试修改FILE_SIZE参数,观察对性能的影响</li>
+        </ol>
+    </div>
+</div>

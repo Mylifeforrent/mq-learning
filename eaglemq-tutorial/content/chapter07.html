@@ -1,0 +1,191 @@
+<div class="chapter-content">
+    <h1>第7章: NameServer服务发现</h1>
+    
+    <div class="info-box">
+        <strong>学习目标:</strong> 深入理解NameServer的服务注册与发现机制,掌握心跳检测、路由管理和集群高可用设计。
+    </div>
+
+    <h2>7.1 NameServer的核心职责</h2>
+    
+    <p>NameServer是整个MQ系统的"电话簿",维护着Broker的状态和Topic的路由信息。</p>
+    
+    <ul>
+        <li><strong>Broker注册:</strong> Broker启动时注册自己的地址、角色、状态</li>
+        <li><strong>心跳检测:</strong> 定期接收心跳,检测Broker存活</li>
+        <li><strong>路由查询:</strong> Producer/Consumer查询Topic在哪些Broker上</li>
+        <li><strong>地址返回:</strong> 返回可用的Broker地址列表</li>
+    </ul>
+
+    <h2>7.2 服务注册流程</h2>
+    
+    <div class="project-code">
+        <h4>Broker注册实现</h4>
+        <pre><code class="language-java">
+/**
+ * 处理Broker注册请求
+ */
+public void handleBrokerRegistry(TcpMsg request) {
+    ServiceRegistryReqDTO registryReq = JSON.parseObject(
+        request.getBody(), 
+        ServiceRegistryReqDTO.class
+    );
+    
+    // 1. 验证账号密码
+    if (!authenticate(registryReq.getUser(), registryReq.getPassword())) {
+        sendErrorResponse(request.getMsgId(), "认证失败");
+        return;
+    }
+    
+    // 2. 提取Broker信息
+    String brokerAddress = getRemoteAddress(request);
+    String brokerRole = registryReq.getBrokerRole(); // master/slave
+    String clusterGroup = registryReq.getClusterGroup();
+    
+    // 3. 注册到路由表
+    RouteInfoManager.registerBroker(brokerAddress, brokerRole, clusterGroup);
+    
+    // 4. 记录注册时间(用于心跳检测)
+    brokerLastHeartbeatTime.put(brokerAddress, System.currentTimeMillis());
+    
+    // 5. 返回成功响应
+    sendSuccessResponse(request.getMsgId());
+    
+    log.info("Broker注册成功: {}, 角色: {}", brokerAddress, brokerRole);
+}
+        </code></pre>
+    </div>
+
+    <h2>7.3 心跳检测机制</h2>
+    
+    <h3>7.3.1 心跳流程</h3>
+    
+    <ol>
+        <li>Broker每隔30秒发送心跳到NameServer</li>
+        <li>NameServer更新该Broker的最后心跳时间</li>
+        <li>NameServer定时扫描,超过120秒未心跳的Broker判定为下线</li>
+        <li>从路由表中移除下线的Broker</li>
+    </ol>
+
+    <div class="project-code">
+        <h4>心跳检测和清理</h4>
+        <pre><code class="language-java">
+/**
+ * 定时扫描离线Broker
+ * 每10秒执行一次
+ */
+public void scanNotActiveBroker() {
+    long currentTime = System.currentTimeMillis();
+    
+    Iterator<Map.Entry<String, Long>> iterator = 
+        brokerLastHeartbeatTime.entrySet().iterator();
+    
+    while (iterator.hasNext()) {
+        Map.Entry<String, Long> entry = iterator.next();
+        String brokerAddress = entry.getKey();
+        long lastHeartbeat = entry.getValue();
+        
+        // 超过120秒未心跳,判定为离线
+        if (currentTime - lastHeartbeat > 120000) {
+            log.warn("Broker离线: {}", brokerAddress);
+            
+            // 从路由表中移除
+            RouteInfoManager.removeBroker(brokerAddress);
+            
+            // 移除心跳记录
+            iterator.remove();
+        }
+    }
+}
+        </code></pre>
+    </div>
+
+    <h2>7.4 路由查询</h2>
+    
+    <div class="code-example">
+        <h4>Producer查询Broker地址</h4>
+        <pre><code class="language-java">
+/**
+ * 查询Topic的Broker地址列表
+ */
+public List<String> queryBrokerAddresses(String topic) {
+    // 1. 查找Topic在哪些Broker上
+    Set<String> brokerSet = topicRouteTable.get(topic);
+    
+    if (brokerSet == null || brokerSet.isEmpty()) {
+        return Collections.emptyList();
+    }
+    
+    // 2. 过滤出活跃的Broker
+    List<String> activeBrokers = new ArrayList<>();
+    for (String broker : brokerSet) {
+        if (isBrokerActive(broker)) {
+            activeBrokers.add(broker);
+        }
+    }
+    
+    return activeBrokers;
+}
+
+/**
+ * 判断Broker是否活跃
+ */
+private boolean isBrokerActive(String brokerAddress) {
+    Long lastHeartbeat = brokerLastHeartbeatTime.get(brokerAddress);
+    if (lastHeartbeat == null) {
+        return false;
+    }
+    
+    // 120秒内有心跳,认为活跃
+    return System.currentTimeMillis() - lastHeartbeat < 120000;
+}
+        </code></pre>
+    </div>
+
+    <h2>7.5 NameServer集群高可用</h2>
+    
+    <h3>7.5.1 无状态设计</h3>
+    
+    <p>NameServer采用<strong>无状态设计</strong>,多个NameServer之间不通信,各自独立维护路由表。</p>
+    
+    <div class="tip-box">
+        <strong>优势:</strong>
+        <ul>
+            <li>简单: 不需要复杂的集群协调协议(如Raft)</li>
+            <li>高性能: 无同步开销</li>
+            <li>高可用: 单个NameServer故障不影响整体</li>
+        </ul>
+    </div>
+
+    <h3>7.5.2 Client端容错</h3>
+    
+    <p>Producer/Consumer同时连接多个NameServer,一个故障自动切换到另一个。</p>
+    
+    <div class="code-example">
+        <h4>Client连接多个NameServer</h4>
+        <pre><code class="language-java">
+// 配置多个NameServer地址
+String nameServers = "192.168.1.1:9876;192.168.1.2:9876;192.168.1.3:9876";
+
+// Client轮询查询
+for (String ns : nameServers.split(";")) {
+    try {
+        List<String> brokers = queryFromNameServer(ns, topic);
+        if (!brokers.isEmpty()) {
+            return brokers;
+        }
+    } catch (Exception e) {
+        log.warn("NameServer {} 查询失败", ns);
+        // 尝试下一个
+    }
+}
+        </code></pre>
+    </div>
+
+    <h2>本章小结</h2>
+    <ul>
+        <li>✅ NameServer的服务注册与发现机制</li>
+        <li>✅ 心跳检测和离线Broker清理</li>
+        <li>✅ 路由查询和地址返回</li>
+        <li>✅ NameServer集群的无状态高可用设计</li>
+    </ul>
+</div>

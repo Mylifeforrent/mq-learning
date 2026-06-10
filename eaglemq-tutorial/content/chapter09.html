@@ -1,0 +1,85 @@
+<div class="chapter-content">
+    <h1>第9章: 重平衡机制</h1>
+    
+    <div class="info-box">
+        <strong>学习目标:</strong> 理解Consumer Group的重平衡原理,掌握队列分配策略。
+    </div>
+
+    <h2>9.1 什么是重平衡?</h2>
+    
+    <p>当Consumer Group中的Consumer数量变化时,需要重新分配Queue给各个Consumer,这个过程叫<strong>重平衡(Rebalance)</strong>。</p>
+    
+    <div class="warning-box">
+        <strong>触发重平衡的场景:</strong>
+        <ul>
+            <li>新增Consumer实例</li>
+            <li>Consumer实例宕机</li>
+            <li>Topic的Queue数量变化</li>
+        </ul>
+    </div>
+
+    <h2>9.2 队列分配策略</h2>
+    
+    <h3>9.2.1 平均分配</h3>
+    
+    <div class="code-example">
+        <h4>平均分配算法</h4>
+        <pre><code class="language-java">
+/**
+ * 平均分配Queue给Consumer
+ */
+public Map<String, List<Integer>> allocateQueues(
+    List<String> consumers, 
+    List<Integer> queues) {
+    
+    Map<String, List<Integer>> allocation = new HashMap<>();
+    
+    int consumerCount = consumers.size();
+    int queueCount = queues.size();
+    
+    // 每个Consumer至少分配的Queue数
+    int average = queueCount / consumerCount;
+    // 剩余的Queue数
+    int remainder = queueCount % consumerCount;
+    
+    int currentIndex = 0;
+    for (int i = 0; i < consumerCount; i++) {
+        String consumer = consumers.get(i);
+        List<Integer> assignedQueues = new ArrayList<>();
+        
+        // 前remainder个Consumer多分配一个Queue
+        int count = average + (i < remainder ? 1 : 0);
+        
+        for (int j = 0; j < count; j++) {
+            assignedQueues.add(queues.get(currentIndex++));
+        }
+        
+        allocation.put(consumer, assignedQueues);
+    }
+    
+    return allocation;
+}
+
+// 示例: 6个Queue, 2个Consumer
+// Consumer-1: [Q0, Q1, Q2]
+// Consumer-2: [Q3, Q4, Q5]
+        </code></pre>
+    </div>
+
+    <h2>9.3 重平衡流程</h2>
+    
+    <ol>
+        <li>检测到Consumer数量变化</li>
+        <li>暂停所有Consumer的消费</li>
+        <li>执行队列分配算法</li>
+        <li>更新每个Consumer的订阅关系</li>
+        <li>恢复消费</li>
+    </ol>
+
+    <h2>本章小结</h2>
+    <ul>
+        <li>✅ 重平衡的触发场景</li>
+        <li>✅ 队列平均分配算法</li>
+        <li>✅ 重平衡的执行流程</li>
+    </ul>
+</div>

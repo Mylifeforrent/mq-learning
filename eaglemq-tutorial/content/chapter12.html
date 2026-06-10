@@ -1,0 +1,172 @@
+<div class="chapter-content">
+    <h1>第12章: 事务消息实现</h1>
+    
+    <div class="info-box">
+        <strong>学习目标:</strong> 深入理解事务消息的两阶段提交和回查机制,掌握分布式事务解决方案。
+    </div>
+
+    <h2>12.1 事务消息的核心问题</h2>
+    
+    <div class="warning-box">
+        <strong>需要解决的问题:</strong>
+        <ol>
+            <li>如何保证本地事务和消息发送的原子性?</li>
+            <li>如果Producer发送Half消息后宕机怎么办?</li>
+            <li>如何避免Consumer看到未提交的消息?</li>
+        </ol>
+    </div>
+
+    <h2>12.2 两阶段提交</h2>
+    
+    <h3>第一阶段: 发送Half消息</h3>
+    
+    <div class="code-example">
+        <h4>Half消息特点</h4>
+        <pre><code class="language-java">
+// Half消息对Consumer不可见
+message.getProperties().put("__TRANSACTION__", "HALF");
+
+// Broker特殊处理
+if (isHalfMessage(message)) {
+    // 1. 存储到CommitLog
+    commitLogHandler.append(topic, message);
+    
+    // 2. 但不构建ConsumeQueue索引
+    // Consumer无法看到这条消息
+    
+    // 3. 记录事务状态为PREPARE
+    transactionTable.put(msgId, TransactionStatus.PREPARE);
+}
+        </code></pre>
+    </div>
+
+    <h3>第二阶段: 提交或回滚</h3>
+    
+    <div class="code-example">
+        <h4>提交消息</h4>
+        <pre><code class="language-java">
+/**
+ * 提交事务消息
+ */
+public void commitMessage(String msgId) {
+    // 1. 更新事务状态
+    transactionTable.put(msgId, TransactionStatus.COMMIT);
+    
+    // 2. 构建ConsumeQueue索引
+    // 现在Consumer可以看到这条消息了
+    consumeQueueHandler.appendConsumeQueue(...);
+}
+
+/**
+ * 回滚消息
+ */
+public void rollbackMessage(String msgId) {
+    // 1. 更新事务状态
+    transactionTable.put(msgId, TransactionStatus.ROLLBACK);
+    
+    // 2. 删除Half消息
+    commitLogHandler.deleteMessage(msgId);
+}
+        </code></pre>
+    </div>
+
+    <h2>12.3 事务回查机制</h2>
+    
+    <p>如果Producer发送Half消息后宕机,Broker需要主动回查事务状态。</p>
+    
+    <div class="project-code">
+        <h4>事务回查实现</h4>
+        <pre><code class="language-java">
+/**
+ * 定时扫描未提交的事务
+ */
+public void scanUncommittedTransactions() {
+    ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
+    
+    scheduler.scheduleAtFixedRate(() -> {
+        // 遍历所有PREPARE状态的事务
+        for (Map.Entry<String, TransactionStatus> entry : transactionTable.entrySet()) {
+            String msgId = entry.getKey();
+            TransactionStatus status = entry.getValue();
+            
+            if (status == TransactionStatus.PREPARE) {
+                // 检查是否超过60秒未提交
+                long prepareTime = getPrepareTime(msgId);
+                if (System.currentTimeMillis() - prepareTime > 60000) {
+                    // 发起回查
+                    checkTransaction(msgId);
+                }
+            }
+        }
+    }, 0, 10, TimeUnit.SECONDS);
+}
+
+/**
+ * 向Producer发起回查
+ */
+private void checkTransaction(String msgId) {
+    // 1. 找到对应的Producer
+    Producer producer = findProducerByMsgId(msgId);
+    
+    // 2. 调用Producer的回查接口
+    LocalTransactionState state = producer.checkLocalTransaction(msgId);
+    
+    // 3. 根据回查结果提交或回滚
+    switch (state) {
+        case COMMIT:
+            commitMessage(msgId);
+            break;
+        case ROLLBACK:
+            rollbackMessage(msgId);
+            break;
+        case UNKNOWN:
+            log.warn("事务状态仍未知,稍后再次回查: {}", msgId);
+            break;
+    }
+}
+        </code></pre>
+    </div>
+
+    <h2>12.4 完整流程示例</h2>
+    
+    <div class="code-example">
+        <h4>订单创建事务</h4>
+        <pre><code class="language-java">
+// 1. 发送Half消息
+MessageDTO message = new MessageDTO();
+message.setTopic("order_topic");
+message.setBody("{\"orderId\": 123}".getBytes());
+
+SendResult result = producer.sendTxMessage(message);
+
+// 2. 执行本地事务
+try {
+    // 插入订单到数据库
+    orderDao.insert(order);
+    
+    // 扣减库存
+    inventoryDao.decrease(order.getProductId(), order.getQuantity());
+    
+    // 事务成功,提交消息
+    return LocalTransactionState.COMMIT;
+    
+} catch (Exception e) {
+    // 事务失败,回滚消息
+    return LocalTransactionState.ROLLBACK;
+}
+        </code></pre>
+    </div>
+
+    <h2>本章小结</h2>
+    <ul>
+        <li>✅ 事务消息的两阶段提交流程</li>
+        <li>✅ Half消息的设计和作用</li>
+        <li>✅ 事务回查机制防止Producer宕机</li>
+        <li>✅ 完整的订单事务示例</li>
+    </ul>
+
+    <div class="info-box">
+        <strong>🎉 恭喜!你已完成EagleMQ全部12章的学习!</strong>
+        <p>现在你已经掌握了分布式消息队列的核心原理和实现细节,可以开始动手实践了!</p>
+    </div>
+</div>

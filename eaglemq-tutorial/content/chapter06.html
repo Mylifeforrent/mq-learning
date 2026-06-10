@@ -1,0 +1,493 @@
+<div class="chapter-content">
+    <h1>第6章: 消息消费流程</h1>
+    
+    <div class="info-box">
+        <strong>学习目标:</strong> 掌握Consumer的Pull模式实现,理解批量消费、ACK机制、重试队列的设计原理,学会处理消费失败场景。
+    </div>
+
+    <h2>6.1 Consumer工作模式</h2>
+    
+    <h3>6.1.1 Pull vs Push</h3>
+    
+    <table style="width: 100%; border-collapse: collapse; margin: 1.5rem 0;">
+        <thead>
+            <tr style="background-color: var(--bg-secondary);">
+                <th style="padding: 12px; border: 1px solid var(--border-color);">特性</th>
+                <th style="padding: 12px; border: 1px solid var(--border-color);">Pull模式(拉取)</th>
+                <th style="padding: 12px; border: 1px solid var(--border-color);">Push模式(推送)</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>主动性</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">Consumer主动拉取</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">Broker主动推送</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>流量控制</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">✅ Consumer控制拉取频率</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">❌ Broker推送,可能压垮Consumer</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>实现复杂度</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">较复杂</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">简单</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid var(--border-color);"><strong>EagleMQ采用</strong></td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">✅ Pull模式</td>
+                <td style="padding: 12px; border: 1px solid var(--border-color);">-</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h2>6.2 Consumer启动流程</h2>
+    
+    <div class="project-code">
+        <h4>Consumer启动: <a href="file:///Users/macbookair/vscode-workspace/从0到1手写分布式消息队列/eaglemq/eaglemq-client/src/main/java/org/idea/eaglemq/client/consumer/DefaultMqConsumer.java">DefaultMqConsumer.java</a></h4>
+        <pre><code class="language-java">
+public class DefaultMqConsumer {
+    
+    private String topic;                    // 订阅的主题
+    private String consumeGroup;             // 消费组名称
+    private Integer batchSize = 32;          // 批量大小
+    private MessageConsumeListener listener; // 消息监听器
+    
+    public void start() throws InterruptedException {
+        // ========== 第一步: 连接NameServer ==========
+        nameServerNettyRemoteClient = new NameServerNettyRemoteClient(nsIp, nsPort);
+        nameServerNettyRemoteClient.buildConnection();
+        
+        // ========== 第二步: 注册Consumer ==========
+        boolean registrySuccess = this.doRegistry();
+        if (!registrySuccess) {
+            throw new RuntimeException("Consumer注册失败");
+        }
+        
+        // ========== 第三步: 启动心跳任务 ==========
+        this.startHeartBeatTask();
+        
+        // ========== 第四步: 获取Broker地址 ==========
+        this.fetchBrokerAddress();
+        
+        // ========== 第五步: 创建重试Topic ==========
+        this.creatRetryTopic();
+        
+        // ========== 第六步: 启动消费任务 ==========
+        this.startConsumeMsgTask(topic);
+        this.startConsumeMsgTask("retry%" + this.getConsumeGroup());
+        
+        // ========== 第七步: 启动地址刷新任务 ==========
+        this.startRefreshBrokerAddressJob();
+    }
+}
+        </code></pre>
+    </div>
+
+    <h2>6.3 消息拉取流程</h2>
+    
+    <h3>6.3.1 核心消费循环</h3>
+    
+    <div class="project-code">
+        <h4>Pull消息主循环</h4>
+        <pre><code class="language-java">
+private void startConsumeMsgTask(String topic) {
+    Thread consumeTask = new Thread(() -> {
+        while (true) {
+            try {
+                // 1. 获取Broker地址列表
+                List<String> brokerAddresses = getBrokerAddresses();
+                
+                if (brokerAddresses.isEmpty()) {
+                    TimeUnit.MILLISECONDS.sleep(1000);
+                    continue;
+                }
+                
+                // 2. 遍历所有Broker,拉取消息
+                for (String brokerAddress : brokerAddresses) {
+                    pullAndConsumeMessages(brokerAddress, topic);
+                }
+                
+                // 3. 控制拉取频率
+                TimeUnit.MILLISECONDS.sleep(brokerHasData ? 100 : 1000);
+                
+            } catch (Exception e) {
+                log.error("消费异常", e);
+            }
+        }
+    }, "consume-msg-task");
+    consumeTask.setDaemon(true);
+    consumeTask.start();
+}
+
+/**
+ * 从指定Broker拉取并消费消息
+ */
+private void pullAndConsumeMessages(String brokerAddress, String topic) {
+    // 1. 获取Broker客户端
+    BrokerNettyRemoteClient brokerClient = getBrokerClient(brokerAddress);
+    
+    // 2. 构建拉取请求
+    String msgId = UUID.randomUUID().toString();
+    ConsumeMsgReqDTO reqDTO = new ConsumeMsgReqDTO();
+    reqDTO.setMsgId(msgId);
+    reqDTO.setTopic(topic);
+    reqDTO.setConsumeGroup(consumeGroup);
+    reqDTO.setBatchSize(batchSize);  // 批量拉取
+    
+    TcpMsg pullReq = new TcpMsg(
+        BrokerEventCode.CONSUME_MSG.getCode(),
+        JSON.toJSONBytes(reqDTO)
+    );
+    
+    // 3. 发送拉取请求(同步)
+    TcpMsg response = brokerClient.sendSyncMsg(pullReq, msgId);
+    
+    // 4. 解析响应
+    ConsumeMsgBaseRespDTO respDTO = JSON.parseObject(
+        response.getBody(), 
+        ConsumeMsgBaseRespDTO.class
+    );
+    
+    List<ConsumeMsgRespDTO> messages = respDTO.getConsumeMsgRespDTOList();
+    
+    // 5. 处理消息
+    if (messages != null && !messages.isEmpty()) {
+        processMessages(messages, brokerClient);
+    }
+}
+        </code></pre>
+    </div>
+
+    <h3>6.3.2 消息处理流程</h3>
+    
+    <div class="project-code">
+        <h4>消费消息并ACK</h4>
+        <pre><code class="language-java">
+private void processMessages(List<ConsumeMsgRespDTO> messages, 
+                              BrokerNettyRemoteClient brokerClient) {
+    for (ConsumeMsgRespDTO messageDTO : messages) {
+        // 1. 转换为ConsumeMessage对象
+        List<ConsumeMessage> consumeMessages = new ArrayList<>();
+        for (ConsumeMsgCommitLogDTO commitLogDTO : messageDTO.getCommitLogContentList()) {
+            ConsumeMessage message = new ConsumeMessage();
+            message.setConsumeMsgCommitLogDTO(commitLogDTO);
+            consumeMessages.add(message);
+        }
+        
+        // 2. 调用用户自定义的消费逻辑
+        ConsumeResult result = listener.consume(consumeMessages);
+        
+        // 3. 根据消费结果发送ACK或重试
+        if (result.getConsumeResultStatus() == ConsumeResultStatus.CONSUME_SUCCESS.getCode()) {
+            // ✅ 消费成功 - 发送ACK
+            sendAck(messageDTO, brokerClient);
+        } else if (result.getConsumeResultStatus() == ConsumeResultStatus.CONSUME_LATER.getCode()) {
+            // ❌ 消费失败 - 发送到重试队列
+            sendRetryRequest(messageDTO, brokerClient);
+        }
+    }
+}
+
+/**
+ * 发送ACK确认
+ */
+private void sendAck(ConsumeMsgRespDTO messageDTO, BrokerNettyRemoteClient brokerClient) {
+    String ackMsgId = UUID.randomUUID().toString();
+    
+    ConsumeMsgAckReqDTO ackReq = new ConsumeMsgAckReqDTO();
+    ackReq.setMsgId(ackMsgId);
+    ackReq.setTopic(topic);
+    ackReq.setConsumeGroup(consumeGroup);
+    ackReq.setQueueId(messageDTO.getQueueId());
+    ackReq.setAckCount(batchSize);
+    
+    TcpMsg ackTcpMsg = new TcpMsg(
+        BrokerEventCode.CONSUME_SUCCESS_MSG.getCode(),
+        JSON.toJSONBytes(ackReq)
+    );
+    
+    TcpMsg ackResponse = brokerClient.sendSyncMsg(ackTcpMsg, ackMsgId);
+    
+    ConsumeMsgAckRespDTO ackResp = JSON.parseObject(
+        ackResponse.getBody(), 
+        ConsumeMsgAckRespDTO.class
+    );
+    
+    if (ackResp.getAckStatus() == AckStatus.SUCCESS.getCode()) {
+        log.info("ACK成功, Queue: {}", messageDTO.getQueueId());
+    } else {
+        log.error("ACK失败!");
+    }
+}
+        </code></pre>
+        <div class="code-explanation">
+            <p><strong>ACK机制的作用:</strong></p>
+            <ul>
+                <li><strong>确认消费:</strong> 告诉Broker"这条消息我已成功处理"</li>
+                <li><strong>更新位点:</strong> Broker更新Consumer的消费进度(offset)</li>
+                <li><strong>删除消息:</strong> Broker可以安全删除已消费的消息</li>
+                <li><strong>保证不丢失:</strong> 未ACK的消息会重新投递</li>
+            </ul>
+        </div>
+    </div>
+
+    <h2>6.4 重试机制</h2>
+    
+    <h3>6.4.1 为什么需要重试?</h3>
+    
+    <div class="warning-box">
+        <strong>消费失败的可能原因:</strong>
+        <ul>
+            <li>网络超时,调用下游服务失败</li>
+            <li>数据库锁冲突,事务回滚</li>
+            <li>业务逻辑异常,数据校验失败</li>
+            <li>依赖的外部服务不可用</li>
+        </ul>
+        <p>对于临时性故障,稍后重试可能成功!</p>
+    </div>
+
+    <h3>6.4.2 重试队列设计</h3>
+    
+    <div class="diagram-container">
+        <svg width="700" height="300" viewBox="0 0 700 300">
+            <text x="350" y="25" text-anchor="middle" font-weight="bold" font-size="14">消息重试流程</text>
+            
+            <!-- Consumer -->
+            <rect x="50" y="60" width="100" height="40" fill="#ec4899" rx="5"/>
+            <text x="100" y="85" text-anchor="middle" fill="white" font-size="11">Consumer</text>
+            
+            <!-- 消费失败 -->
+            <line x1="150" y1="80" x2="200" y2="80" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="200,80 190,75 190,85" fill="#ef4444"/>
+            <text x="175" y="70" text-anchor="middle" font-size="10" fill="#ef4444">消费失败</text>
+            
+            <!-- 重试队列 -->
+            <rect x="200" y="60" width="120" height="40" fill="#f59e0b" rx="5"/>
+            <text x="260" y="85" text-anchor="middle" fill="white" font-size="11">Retry Queue</text>
+            
+            <!-- 延迟投递 -->
+            <line x1="320" y1="80" x2="370" y2="80" stroke="#f59e0b" stroke-width="2"/>
+            <polygon points="370,80 360,75 360,85" fill="#f59e0b"/>
+            <text x="345" y="70" text-anchor="middle" font-size="10">延迟N秒</text>
+            
+            <!-- Broker -->
+            <rect x="370" y="60" width="100" height="40" fill="#2563eb" rx="5"/>
+            <text x="420" y="85" text-anchor="middle" fill="white" font-size="11">Broker</text>
+            
+            <!-- 重新投递 -->
+            <line x1="470" y1="80" x2="520" y2="80" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="520,80 510,75 510,85" fill="#2563eb"/>
+            <text x="495" y="70" text-anchor="middle" font-size="10">重新投递</text>
+            
+            <!-- Consumer再次消费 -->
+            <rect x="520" y="60" width="100" height="40" fill="#ec4899" rx="5"/>
+            <text x="570" y="85" text-anchor="middle" fill="white" font-size="11">Consumer</text>
+            
+            <!-- 重试次数判断 -->
+            <rect x="200" y="140" width="300" height="120" fill="var(--bg-secondary)" stroke="var(--border-color)" rx="8"/>
+            <text x="220" y="165" font-weight="bold" font-size="12">重试策略:</text>
+            <text x="220" y="190" font-size="11">• 第1次重试: 延迟10秒</text>
+            <text x="220" y="210" font-size="11">• 第2次重试: 延迟30秒</text>
+            <text x="220" y="230" font-size="11">• 第3次重试: 延迟60秒</text>
+            <text x="220" y="250" font-size="11">• ... 最多16次重试</text>
+        </svg>
+    </div>
+
+    <h3>6.4.3 重试实现</h3>
+    
+    <div class="project-code">
+        <h4>发送重试请求</h4>
+        <pre><code class="language-java">
+/**
+ * 消费失败,发送到重试队列
+ */
+private void sendRetryRequest(ConsumeMsgRespDTO messageDTO, 
+                               BrokerNettyRemoteClient brokerClient) {
+    ConsumeMsgRetryReqDTO retryReq = new ConsumeMsgRetryReqDTO();
+    retryReq.setMsgId(UUID.randomUUID().toString());
+    
+    List<ConsumeMsgRetryReqDetailDTO> retryDetails = new ArrayList<>();
+    
+    for (ConsumeMsgCommitLogDTO commitLogDTO : messageDTO.getCommitLogContentList()) {
+        ConsumeMsgRetryReqDetailDTO detail = new ConsumeMsgRetryReqDetailDTO();
+        
+        // 设置重试参数
+        detail.setConsumerGroup(this.getConsumeGroup());
+        detail.setTopic(this.getTopic());
+        detail.setQueueId(messageDTO.getQueueId());
+        detail.setCommitLogOffset(commitLogDTO.getCommitLogOffset());
+        detail.setCommitLogMsgLength(commitLogDTO.getCommitLogSize());
+        detail.setCommitLogName(commitLogDTO.getFileName());
+        
+        // 重试次数+1
+        detail.setRetryTime(commitLogDTO.getRetryTimes() + 1);
+        
+        retryDetails.add(detail);
+        
+        log.info("消息进入重试队列, 重试次数: {}", detail.getRetryTime());
+    }
+    
+    retryReq.setConsumeMsgRetryReqDetailDTOList(retryDetails);
+    
+    // 发送重试请求
+    TcpMsg retryTcpMsg = new TcpMsg(
+        BrokerEventCode.CONSUME_LATER_MSG.getCode(),
+        JSON.toJSONBytes(retryReq)
+    );
+    
+    TcpMsg retryResponse = brokerClient.sendSyncMsg(retryTcpMsg, retryReq.getMsgId());
+    
+    log.info("重试请求响应: {}", JSON.toJSONString(retryResponse));
+}
+        </code></pre>
+    </div>
+
+    <h3>6.4.4 死信队列</h3>
+    
+    <p>如果消息重试16次仍然失败,会进入<strong>死信队列(Dead Letter Queue)</strong>,需要人工介入处理。</p>
+    
+    <div class="info-box">
+        <strong>死信队列处理建议:</strong>
+        <ul>
+            <li>监控死信队列,设置告警</li>
+            <li>定期分析死信消息,找出根本原因</li>
+            <li>手动修复数据后,重新投递或丢弃</li>
+            <li>记录日志,便于问题追踪</li>
+        </ul>
+    </div>
+
+    <h2>6.5 消费位点管理</h2>
+    
+    <h3>6.5.1 什么是消费位点?</h3>
+    
+    <p>消费位点(Offset)记录Consumer已经消费到哪个位置,重启后可以从该位置继续消费。</p>
+    
+    <div class="code-example">
+        <h4>位点存储结构</h4>
+        <pre><code class="language-java">
+// consumequeue-offset.json
+{
+  "order_topic": {
+    "consumer_group_A": {
+      "queue_0": 12345,  // Queue 0消费到offset 12345
+      "queue_1": 12300,
+      "queue_2": 12400
+    }
+  }
+}
+        </code></pre>
+    </div>
+
+    <h3>6.5.2 位点更新时机</h3>
+    
+    <ol>
+        <li><strong>ACK成功后:</strong> Broker更新内存中的位点</li>
+        <li><strong>定期持久化:</strong> 每隔5秒将位点写入文件</li>
+        <li><strong>重启恢复:</strong> Consumer启动时从文件加载位点</li>
+    </ol>
+
+    <h2>6.6 批量消费优化</h2>
+    
+    <h3>6.6.1 为什么批量消费?</h3>
+    
+    <ul>
+        <li><strong>减少网络往返:</strong> 一次拉取多条消息</li>
+        <li><strong>提高吞吐量:</strong> 批量处理效率更高</li>
+        <li><strong>降低延迟:</strong> amortized延迟更低</li>
+    </ul>
+
+    <h3>6.6.2 批量消费示例</h3>
+    
+    <div class="code-example">
+        <h4>批量消费实现</h4>
+        <pre><code class="language-java">
+// 配置批量大小
+consumer.setBatchSize(32);
+
+// 监听器接收批量消息
+consumer.setMessageConsumeListener(new MessageConsumeListener() {
+    @Override
+    public ConsumeResult consume(List<ConsumeMessage> messages) {
+        // 批量处理
+        for (ConsumeMessage message : messages) {
+            // 处理单条消息
+            processMessage(message);
+        }
+        
+        // 批量提交数据库(提高性能)
+        batchInsertToDB(messages);
+        
+        return new ConsumeResult(ConsumeResultStatus.CONSUME_SUCCESS);
+    }
+});
+        </code></pre>
+    </div>
+
+    <h2>6.7 消费者负载均衡</h2>
+    
+    <h3>6.7.1 Consumer Group</h3>
+    
+    <p>同一Consumer Group内的多个Consumer共同分担消息,实现负载均衡。</p>
+    
+    <div class="diagram-container">
+        <svg width="600" height="250" viewBox="0 0 600 250">
+            <text x="300" y="25" text-anchor="middle" font-weight="bold" font-size="14">Consumer Group负载均衡</text>
+            
+            <!-- Topic with 6 queues -->
+            <rect x="50" y="60" width="100" height="120" fill="#2563eb" rx="5"/>
+            <text x="100" y="80" text-anchor="middle" fill="white" font-weight="bold">Topic</text>
+            <text x="100" y="100" text-anchor="middle" fill="white" font-size="10">Q0 Q1 Q2</text>
+            <text x="100" y="120" text-anchor="middle" fill="white" font-size="10">Q3 Q4 Q5</text>
+            
+            <!-- Consumer 1 -->
+            <rect x="250" y="60" width="100" height="50" fill="#ec4899" rx="5"/>
+            <text x="300" y="80" text-anchor="middle" fill="white" font-weight="bold">Consumer-1</text>
+            <text x="300" y="100" text-anchor="middle" fill="white" font-size="10">消费 Q0, Q1, Q2</text>
+            
+            <!-- Consumer 2 -->
+            <rect x="250" y="130" width="100" height="50" fill="#ec4899" rx="5"/>
+            <text x="300" y="150" text-anchor="middle" fill="white" font-weight="bold">Consumer-2</text>
+            <text x="300" y="170" text-anchor="middle" fill="white" font-size="10">消费 Q3, Q4, Q5</text>
+            
+            <!-- Arrows -->
+            <line x1="150" y1="80" x2="250" y2="85" stroke="#64748b" stroke-width="2"/>
+            <line x1="150" y1="100" x2="250" y2="85" stroke="#64748b" stroke-width="2"/>
+            <line x1="150" y1="120" x2="250" y2="85" stroke="#64748b" stroke-width="2"/>
+            
+            <line x1="150" y1="140" x2="250" y2="155" stroke="#64748b" stroke-width="2"/>
+            <line x1="150" y1="160" x2="250" y2="155" stroke="#64748b" stroke-width="2"/>
+            <line x1="150" y1="180" x2="250" y2="155" stroke="#64748b" stroke-width="2"/>
+            
+            <text x="450" y="100" font-size="11">• 每个Queue只被一个Consumer消费</text>
+            <text x="450" y="120" font-size="11">• Consumer数量 ≤ Queue数量</text>
+            <text x="450" y="140" font-size="11">• 新增Consumer会触发重平衡</text>
+        </svg>
+    </div>
+
+    <h2>本章小结</h2>
+    
+    <p>通过本章学习,你应该掌握了:</p>
+    <ul>
+        <li>✅ Pull模式的工作原理和优势</li>
+        <li>✅ ACK机制保证消息不丢失</li>
+        <li>✅ 重试队列和死信队列的设计</li>
+        <li>✅ 消费位点管理和持久化</li>
+        <li>✅ 批量消费的性能优化</li>
+        <li>✅ Consumer Group的负载均衡</li>
+    </ul>
+
+    <div class="info-box">
+        <strong>下一章预告:</strong> 我们将进入高级篇,深入讲解NameServer的服务发现机制、Broker集群架构和重平衡策略。
+    </div>
+
+    <div class="practice-section">
+        <h3>📝 实践练习</h3>
+        <ol>
+            <li>启动多个Consumer,观察负载均衡效果</li>
+            <li>模拟消费失败,验证重试机制是否生效</li>
+            <li>查看consumequeue-offset.json文件,理解位点存储</li>
+            <li>调整batchSize参数,测试对吞吐量的影响</li>
+        </ol>
+    </div>
+</div>

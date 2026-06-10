@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EagleMQ - 从0到1手写分布式消息队列教程</title>
+    
+    <!-- Prism.js 代码高亮 -->
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css" rel="stylesheet" />
+    
+    <!-- 自定义样式 -->
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/responsive.css">
+</head>
+<body>
+    <!-- 顶部导航栏 -->
+    <header class="top-nav">
+        <div class="nav-container">
+            <div class="logo">
+                <h1>🦅 EagleMQ 教程</h1>
+            </div>
+            <div class="nav-controls">
+                <input type="text" id="searchInput" placeholder="搜索教程..." class="search-box">
+                <button id="themeToggle" class="theme-btn">🌙</button>
+                <select id="chapterSelect" class="chapter-select">
+                    <option value="">选择章节...</option>
+                </select>
+            </div>
+        </div>
+    </header>
+
+    <!-- 主体内容区 -->
+    <div class="main-container">
+        <!-- 左侧目录 -->
+        <aside class="sidebar">
+            <nav class="toc">
+                <h3>目录</h3>
+                <ul id="tocList">
+                    <!-- 动态生成 -->
+                </ul>
+            </nav>
+        </aside>
+
+        <!-- 主要内容 -->
+        <main class="content-area">
+            <div id="contentContainer">
+                <!-- 动态加载章节内容 -->
+                <div class="welcome-page">
+                    <h1>欢迎学习 EagleMQ</h1>
+                    <p class="intro-text">
+                        这是一个从零开始实现分布式消息队列的完整教程。通过理论学习、代码实践和项目源码分析,
+                        你将深入理解消息队列的核心原理,并能够独立实现一个生产级的MQ系统。
+                    </p>
+                    
+                    <div class="feature-grid">
+                        <div class="feature-card">
+                            <h3>📚 系统化学习</h3>
+                            <p>从基础概念到高级特性,循序渐进掌握MQ核心知识</p>
+                        </div>
+                        <div class="feature-card">
+                            <h3>💻 实战导向</h3>
+                            <p>结合真实项目代码,理论与实践并重</p>
+                        </div>
+                        <div class="feature-card">
+                            <h3>🎯 深度剖析</h3>
+                            <p>深入源码级别,理解每一个设计决策</p>
+                        </div>
+                        <div class="feature-card">
+                            <h3>🚀 即学即用</h3>
+                            <p>每个章节都有可运行的示例和练习</p>
+                        </div>
+                    </div>
+
+                    <div class="learning-path">
+                        <h2>学习路径</h2>
+                        <ol>
+                            <li><strong>入门篇</strong> - 理解消息队列的基本概念和架构</li>
+                            <li><strong>进阶篇</strong> - 掌握核心存储机制和性能优化</li>
+                            <li><strong>实战篇</strong> - 实现消息生产和消费流程</li>
+                            <li><strong>高级篇</strong> - 构建分布式集群架构</li>
+                            <li><strong>专家篇</strong> - 探索延迟消息、事务等高级特性</li>
+                        </ol>
+                        <button class="start-btn" onclick="loadChapter('chapter01')">开始学习 →</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 底部导航 -->
+            <div class="bottom-nav">
+                <button id="prevBtn" class="nav-btn" disabled>← 上一章</button>
+                <button id="nextBtn" class="nav-btn">下一章 →</button>
+            </div>
+        </main>
+    </div>
+
+    <!-- Prism.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-json.min.js"></script>
+    
+    <!-- 自定义脚本 -->
+    <script src="js/theme.js"></script>
+    <script src="js/navigation.js"></script>
+    <script src="js/search.js"></script>
+    <script src="js/main.js"></script>
+</body>
+</html>

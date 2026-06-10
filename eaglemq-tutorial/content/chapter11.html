@@ -1,0 +1,122 @@
+<div class="chapter-content">
+    <h1>第11章: 消息协议与编解码</h1>
+    
+    <div class="info-box">
+        <strong>学习目标:</strong> 理解TCP通信协议设计,掌握消息序列化/反序列化和自定义协议头。
+    </div>
+
+    <h2>11.1 TCP协议设计</h2>
+    
+    <p>EagleMQ基于Netty实现高性能TCP通信,自定义应用层协议。</p>
+
+    <h2>11.2 消息结构</h2>
+    
+    <div class="project-code">
+        <h4>TcpMsg消息结构: <a href="file:///Users/macbookair/vscode-workspace/从0到1手写分布式消息队列/eaglemq/eaglemq-common/src/main/java/org/idea/eaglemq/common/coder/TcpMsg.java">TcpMsg.java</a></h4>
+        <pre><code class="language-java">
+/**
+ * TCP消息结构
+ * 
+ * 协议格式:
+ * | magicCode(4字节) | length(4字节) | code(4字节) | body(N字节) |
+ */
+public class TcpMsg {
+    private int magicCode;   // 魔数(协议标识)
+    private int length;      // 消息体长度
+    private int code;        // 事件码(请求类型)
+    private byte[] body;     // 消息体内容
+    
+    public TcpMsg(int code, byte[] body) {
+        this.magicCode = 0x12345678; // 固定魔数
+        this.code = code;
+        this.body = body;
+        this.length = body.length;
+    }
+}
+        </code></pre>
+    </div>
+
+    <h2>11.3 编解码器</h2>
+    
+    <div class="project-code">
+        <h4>编码器实现</h4>
+        <pre><code class="language-java">
+/**
+ * TCP消息编码器
+ */
+public class TcpMsgEncoder extends MessageToByteEncoder<TcpMsg> {
+    
+    @Override
+    protected void encode(ChannelHandlerContext ctx, TcpMsg msg, ByteBuf out) {
+        // 写入魔数
+        out.writeInt(msg.getMagicCode());
+        
+        // 写入消息体长度
+        out.writeInt(msg.getLength());
+        
+        // 写入事件码
+        out.writeInt(msg.getCode());
+        
+        // 写入消息体
+        out.writeBytes(msg.getBody());
+    }
+}
+
+/**
+ * TCP消息解码器
+ */
+public class TcpMsgDecoder extends ByteToMessageDecoder<TcpMsg> {
+    
+    @Override
+    protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
+        // 读取魔数(校验协议)
+        int magicCode = in.readInt();
+        if (magicCode != 0x12345678) {
+            throw new IllegalArgumentException("Invalid magic code");
+        }
+        
+        // 读取消息体长度
+        int length = in.readInt();
+        
+        // 读取事件码
+        int code = in.readInt();
+        
+        // 读取消息体
+        byte[] body = new byte[length];
+        in.readBytes(body);
+        
+        // 构建TcpMsg对象
+        TcpMsg msg = new TcpMsg(code, body);
+        out.add(msg);
+    }
+}
+        </code></pre>
+    </div>
+
+    <h2>11.4 事件码定义</h2>
+    
+    <div class="code-example">
+        <h4>常见事件码</h4>
+        <pre><code class="language-java">
+public class BrokerEventCode {
+    public static final int SEND_MSG = 1;           // 发送消息
+    public static final int CONSUME_MSG = 2;        // 拉取消息
+    public static final int CONSUME_SUCCESS_MSG = 3;// 消费ACK
+    public static final int CONSUME_LATER_MSG = 4;  // 消费失败重试
+}
+
+public class NameServerEventCode {
+    public static final int REGISTRY = 101;         // 注册
+    public static final int HEART_BEAT = 102;       // 心跳
+    public static final int PULL_BROKER_IP_LIST = 103; // 查询Broker地址
+}
+        </code></pre>
+    </div>
+
+    <h2>本章小结</h2>
+    <ul>
+        <li>✅ TCP协议结构设计</li>
+        <li>✅ 编解码器实现</li>
+        <li>✅ 事件码定义和使用</li>
+    </ul>
+</div>
